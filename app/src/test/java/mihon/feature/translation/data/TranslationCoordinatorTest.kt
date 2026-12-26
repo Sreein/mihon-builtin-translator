@@ -43,6 +43,8 @@ import mihon.feature.translation.domain.model.TranslationStatus
 import okio.ByteString.Companion.toByteString
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import tachiyomi.domain.chapter.model.Chapter
 import java.io.ByteArrayInputStream
@@ -1130,9 +1132,17 @@ class TranslationCoordinatorTest {
             )
 
             val pages = makeChapterPages(chapterId = 606L, count = 3)
+            val nextStream = requireNotNull(pages[1].stream)
+            val translationCallsAtRead = mutableListOf<Int>()
+            pages[1].stream = {
+                translationCallsAtRead += cloudCalls
+                nextStream()
+            }
             coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 31L, mangaTitle = "Overlap")
             runCurrent()
 
+            // On the test dispatcher the current translation must yield before the next stream opens.
+            translationCallsAtRead shouldBe listOf(1)
             // While Page 0 is still waiting on Cloud API, Page 1's vision stage has ALREADY finished & recycled!
             pages[0].translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Translating>()
             cloudCalls shouldBe 1
@@ -1173,6 +1183,126 @@ class TranslationCoordinatorTest {
             )
             advanceUntilIdle()
         }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `only waits for in-flight OCR when the next page still has the same content`(imageChanged: Boolean) =
+        runTest {
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val nextOcrStarted = CompletableDeferred<Unit>()
+            val finishNextOcr = CompletableDeferred<Unit>()
+            var ocrCalls = 0
+            coEvery { ocr.recognize(any(), any(), any()) } coAnswers {
+                val attempt = ++ocrCalls
+                if (attempt == 2) {
+                    nextOcrStarted.complete(Unit)
+                    finishNextOcr.await()
+                }
+                secondArg<List<TextBlock>>().map { it.copy(originalText = "もうすぐ着くよ$attempt") }
+            }
+            val translated = mutableListOf<String>()
+            coEvery { translator.translatePage(any(), any()) } coAnswers {
+                translated += firstArg<List<TextBlock>>().single().originalText
+                if (translated.size == 1) nextOcrStarted.await()
+                TranslationBatchResult.Success(mapOf(1 to "马上就到"), "cloud")
+            }
+
+            val coordinator = makePrefetchCoordinator(ocr, translator)
+            val pages = makeChapterPages(count = 2)
+            var reads = 0
+            pages[1].stream = {
+                reads++
+                val image = if (imageChanged && reads > 1) "updated" else "original"
+                ByteArrayInputStream(image.encodeToByteArray())
+            }
+            coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 31L, mangaTitle = "Overlap")
+            runCurrent()
+
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("cloud")
+            reads shouldBe 2
+            translated.size shouldBe if (imageChanged) 2 else 1
+            finishNextOcr.complete(Unit)
+            advanceUntilIdle()
+
+            val expectedCalls = if (imageChanged) 3 else 2
+            pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("cloud")
+            ocrCalls shouldBe expectedCalls
+            translated shouldBe listOf("もうすぐ着くよ1", "もうすぐ着くよ$expectedCalls")
+        }
+
+    @Test
+    fun `jumping away and back does not reopen a cancelled read until it finishes`() = runTest {
+        val ocr = mockk<OcrEngine>()
+        val translator = mockk<TextTranslator>()
+        val allowTranslation = CompletableDeferred<Unit>()
+        coEvery { ocr.recognize(any(), any(), any()) } answers {
+            secondArg<List<TextBlock>>().map { it.copy(originalText = "もうすぐ着くよ") }
+        }
+        coEvery { translator.translatePage(any(), any()) } coAnswers {
+            allowTranslation.await()
+            TranslationBatchResult.Success(mapOf(1 to "马上就到"), "cloud")
+        }
+        val coordinator = makePrefetchCoordinator(ocr, translator)
+        val pages = makeChapterPages(count = 4)
+        pages[2].status = Page.State.Queue
+        val stream = requireNotNull(pages[1].stream)
+        var reads = 0
+        var readsBeforeRelease = 0
+        var jumpState: TranslationStatus? = null
+        pages[1].stream = {
+            if (++reads == 1) {
+                // Advance the other jobs while this non-suspending read is still open.
+                allowTranslation.complete(Unit)
+                runCurrent()
+                coordinator.onPageSelected(pages, currentIndex = 3, mangaId = 31L, mangaTitle = "Jump")
+                runCurrent()
+                jumpState = pages[3].translationStateFlow.value
+                coordinator.onPageSelected(pages, currentIndex = 1, mangaId = 31L, mangaTitle = "Jump")
+                runCurrent()
+                readsBeforeRelease = reads
+            }
+            stream()
+        }
+
+        coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 31L, mangaTitle = "Jump")
+        advanceUntilIdle()
+
+        jumpState shouldBe TranslationStatus.Ready("cloud")
+        readsBeforeRelease shouldBe 1
+        reads shouldBe 2
+        pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("cloud")
+        coVerify(exactly = 3) { val _ = ocr.recognize(any(), any(), any()) }
+    }
+
+    private fun TestScope.makePrefetchCoordinator(ocr: OcrEngine, translator: TextTranslator): TranslationCoordinator {
+        val detector = mockk<TextDetector>()
+        val typesetter = mockk<ImageTypesetter>()
+        every { detector.isAvailable } returns true
+        every { ocr.isAvailable } returns true
+        coEvery { detector.detect(any()) } returns listOf(
+            TextBlock(1, 20f, 20f, 100f, 220f, isVertical = true, originalText = ""),
+        )
+        coEvery { typesetter.render(any(), any(), any(), any()) } answers { firstArg() }
+        return TranslationCoordinator(
+            textDetector = detector,
+            ocrEngine = ocr,
+            textTranslator = translator,
+            imageTypesetter = typesetter,
+            cache = makeCache(),
+            preferences = TranslationPreferences(InMemoryPreferenceStore()).apply { preloadPages.set(1) },
+            parentScope = backgroundScope,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            decodeBitmap = {
+                mockk<Bitmap>(relaxed = true) {
+                    every { width } returns 900
+                    every { height } returns 1300
+                }
+            },
+            encodeBitmap = { "rendered".encodeToByteArray() },
+            isLowRamDevice = { false },
+        )
+    }
 
     @Test
     fun `warms up ONNX asynchronously on beginMangaSession and unloads after 120s idle unless resumed`() =
