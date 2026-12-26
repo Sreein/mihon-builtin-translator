@@ -388,11 +388,14 @@ class TranslationCache(
     suspend fun enforceSizeLimit(
         maxBytes: Long,
         protectedIds: Set<Long> = protectedIdsProvider(),
+        afterWrite: Boolean = false,
     ): Int = withContext(dispatcher) {
         if (maxBytes <= 0L) return@withContext 0
         var affectedMangaIds: Set<Long> = emptySet()
         val evictedCount = manifestMutex.withLock {
             ensureManifestLoadedLocked()
+            // Missing files can only lower the recorded total. Reconcile before evicting or on explicit checks.
+            if (afterWrite && manifestFitsWithinLimitLocked(maxBytes)) return@withLock 0
             pruneMissingDiskFilesLocked()
 
             var currentBytes = manifestEntries.values.sumOf { it.sizeBytes }
@@ -557,6 +560,15 @@ class TranslationCache(
             }
         }
         pruneMissingDiskFilesLocked()
+    }
+
+    private fun manifestFitsWithinLimitLocked(maxBytes: Long): Boolean {
+        var remaining = maxBytes
+        for (entry in manifestEntries.values) {
+            if (entry.sizeBytes !in 0L..remaining) return false
+            remaining -= entry.sizeBytes
+        }
+        return true
     }
 
     private fun pruneMissingDiskFilesLocked() {

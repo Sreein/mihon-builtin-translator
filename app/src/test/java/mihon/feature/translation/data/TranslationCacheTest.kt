@@ -29,7 +29,10 @@ class TranslationCacheTest {
 
     private var nowEpochMs = 1_700_000_000_000L
 
-    private fun TestScope.createCache(ttl: Duration = 30.minutes): TranslationCache {
+    private fun TestScope.createCache(
+        ttl: Duration = 30.minutes,
+        onCacheClearedOrEvicted: (Set<Long>?) -> Unit = {},
+    ): TranslationCache {
         return TranslationCache(
             rootDir = File(tempRoot, "cache"),
             indexDir = File(tempRoot, "index"),
@@ -41,6 +44,7 @@ class TranslationCacheTest {
             saveDelay = Duration.ZERO,
             dispatcher = StandardTestDispatcher(testScheduler),
             now = { nowEpochMs },
+            onCacheClearedOrEvicted = onCacheClearedOrEvicted,
         )
     }
 
@@ -140,6 +144,73 @@ class TranslationCacheTest {
         preferences.resetStats()
         preferences.getStats().pagesTranslated shouldBe 0L
         preferences.getStats().totalTokens shouldBe 0L
+    }
+
+    @Test
+    fun `writes within the limit defer missing file cleanup to explicit checks`() = runTest {
+        val cache = createCache()
+        val missing = cache.putRendered("old", "cfg", "render", ByteArray(20), mangaId = 1L)
+        missing.delete() shouldBe true
+        cache.putRendered("new", "cfg", "render", ByteArray(80), mangaId = 2L)
+
+        val manifest = File(tempRoot, "index/${TranslationCache.MANIFEST_FILE_NAME}")
+        val before = manifest.readText()
+        cache.enforceSizeLimit(maxBytes = 101L, afterWrite = true) shouldBe 0
+        cache.enforceSizeLimit(maxBytes = 100L, afterWrite = true) shouldBe 0
+        manifest.readText() shouldBe before
+
+        cache.enforceSizeLimit(maxBytes = 100L) shouldBe 0
+        manifest.readText() shouldNotBe before
+        cache.cachedMangaSummary() shouldBe mapOf(2L to 80L)
+    }
+
+    @Test
+    fun `expired files do not cause eviction when the remaining files fit`() = runTest {
+        val cache = createCache()
+        val expired = cache.putRendered("old", "cfg", "render", ByteArray(1), mangaId = 1L)
+        nowEpochMs += 30.minutes.inWholeMilliseconds
+        val live = cache.putRendered("new", "cfg", "render", ByteArray(100), mangaId = 2L)
+        expired.exists() shouldBe false
+
+        cache.enforceSizeLimit(maxBytes = 100L, afterWrite = true) shouldBe 0
+        live.isFile shouldBe true
+        cache.cachedMangaSummary() shouldBe mapOf(2L to 100L)
+    }
+
+    @Test
+    fun `a write one byte over the limit respects protection and evicts to the target`() = runTest {
+        var evictedIds: Set<Long>? = emptySet()
+        val cache = createCache { evictedIds = it }
+        val kept = cache.putRendered("keep", "cfg", "render", ByteArray(80), mangaId = 1L)
+        val first = cache.putRendered("first", "cfg", "render", ByteArray(1), mangaId = 2L)
+        val second = cache.putRendered("second", "cfg", "render", ByteArray(20), mangaId = 2L)
+
+        cache.enforceSizeLimit(100L, protectedIds = setOf(1L, 2L), afterWrite = true) shouldBe 0
+        evictedIds shouldBe emptySet<Long>()
+        cache.enforceSizeLimit(100L, protectedIds = setOf(1L), afterWrite = true) shouldBe 2
+        evictedIds shouldBe setOf(2L)
+        kept.isFile shouldBe true
+        first.exists() shouldBe false
+        second.exists() shouldBe false
+        cache.totalSizeBytes() shouldBe 80L
+    }
+
+    @Test
+    fun `a write counts both layers and evicts the rendered file first on a tie`() = runTest {
+        val cache = createCache()
+        val meta = PageTranslationMeta(
+            imageHash = "page",
+            blocks = emptyList(),
+            engineUsed = "test",
+            translatedAtEpochMs = nowEpochMs,
+        )
+        cache.putMeta("page", "cfg", meta)
+        val metaSize = cache.totalSizeBytes()
+        val rendered = cache.putRendered("page", "cfg", "render", ByteArray(metaSize.toInt()))
+
+        cache.enforceSizeLimit(maxBytes = 2 * metaSize - 1, afterWrite = true) shouldBe 1
+        rendered.exists() shouldBe false
+        cache.getMeta("page", "cfg") shouldBe meta
     }
 
     @Test
