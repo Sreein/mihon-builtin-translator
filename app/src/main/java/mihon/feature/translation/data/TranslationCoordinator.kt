@@ -687,6 +687,7 @@ class TranslationCoordinator(
 
     private suspend fun purgeStaleQueueLocked(validToken: Long) {
         queueMutex.withLock {
+            if (!isSessionActive(validToken)) return@withLock
             val staleKeys = pendingQueue.entries
                 .filter { (_, req) -> req.sessionToken != validToken }
                 .map { it.key }

@@ -16,6 +16,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
@@ -47,6 +48,7 @@ import tachiyomi.domain.chapter.model.Chapter
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.time.ZoneOffset
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -277,6 +279,49 @@ class TranslationCoordinatorTest {
             preferences.getStats().pagesTranslated shouldBe 3L
             preferences.getStats().totalTokens shouldBe 186L
         }
+
+    @Test
+    fun `late cancellation from a previous book leaves the new page queued`() = runTest {
+        val standard = StandardTestDispatcher(testScheduler)
+        var delayCleanup = false
+        var cleanup: Runnable? = null
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (delayCleanup) {
+                    delayCleanup = false
+                    cleanup = block
+                } else {
+                    standard.dispatch(context, block)
+                }
+            }
+        }
+        val coordinator = TranslationCoordinator(
+            textDetector = PlaceholderTextDetector(),
+            ocrEngine = PlaceholderOcrEngine(),
+            textTranslator = mockk(relaxed = true),
+            imageTypesetter = mockk(relaxed = true),
+            cache = makeCache(),
+            preferences = TranslationPreferences(InMemoryPreferenceStore()),
+            parentScope = backgroundScope,
+            dispatcher = dispatcher,
+        )
+        coordinator.beginMangaSession(1L)
+        runCurrent()
+
+        delayCleanup = true
+        coordinator.cancelAll()
+        val page = makeChapterPages(count = 1).single().apply { status = Page.State.Queue }
+        coordinator.onPageSelected(listOf(page), currentIndex = 0, mangaId = 2L, mangaTitle = "Second")
+        runCurrent()
+        page.translationStateFlow.value shouldBe TranslationStatus.Queued
+
+        requireNotNull(cleanup).run()
+        runCurrent()
+        page.translationStateFlow.value shouldBe TranslationStatus.Queued
+        page.status = Page.State.Ready
+        advanceUntilIdle()
+        page.translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Unavailable>()
+    }
 
     @Test
     fun `isolates dialogue context across manga switches and guards against late responses or stale onCleared`() =
