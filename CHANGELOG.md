@@ -109,6 +109,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - Fix Shikimori login not completing properly ([@MajorTanya](https://github.com/MajorTanya)) ([#4429](https://github.com/mihonapp/mihon/pull/4429))
 - Fix sites opened in WebView seeing a phone when a source, or the default user agent setting, asks for a computer or a tablet ([@Starmania](https://github.com/Starmania))
 - Keep page translation running when you quickly switch to another book.
+- Let translation follow a page jump even when an earlier image has not loaded yet.
 
 ## [v0.21.3] - 2026-10-26
 ### Added

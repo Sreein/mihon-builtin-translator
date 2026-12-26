@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -849,7 +850,7 @@ class TranslationCoordinator(
             if (
                 activeKey == request.key &&
                 activeRequestToken == sessionToken &&
-                activeJob?.isActive == true
+                activeJob?.isCancelled == false
             ) {
                 continue
             }
@@ -952,39 +953,48 @@ class TranslationCoordinator(
         if (workerJob?.isActive == true) return
         workerJob = coordinatorScope.launch {
             while (true) {
-                val next = queueMutex.withLock {
-                    dequeueNextValidRequestLocked()
-                } ?: break
-
-                val job = launch {
-                    try {
-                        withLogPage(next.page.number) {
-                            processRequest(next)
-                        }
-                    } catch (e: CancellationException) {
-                        resetIfInFlight(next.page)
-                        throw e
-                    } catch (e: Exception) {
-                        logcat(LogPriority.ERROR, e) { "Unexpected translation pipeline error" }
-                        debugLogger?.error(STAGE, pageNumber = next.page.number) {
-                            "Pipeline exception: ${e.javaClass.simpleName} ${e.message}"
-                        }
-                        if (isSessionActive(next.sessionToken)) {
-                            next.page.translationStateFlow.value = TranslationStatus.Error(
-                                message = e.message ?: "Translation failed",
-                            )
-                        }
+                val next: QueuedRequest
+                val job: Job
+                queueMutex.withLock {
+                    next = dequeueNextValidRequestLocked() ?: run {
+                        workerJob = null
+                        return@launch
                     }
+                    // A page jump must see both the selected page and its cancellable job.
+                    job = launch(start = CoroutineStart.LAZY) { processQueuedRequest(next) }
+                    activeJob = job
                 }
-                queueMutex.withLock { activeJob = job }
                 job.join()
                 queueMutex.withLock {
+                    if (job.isCancelled && pendingQueue[next.key]?.page !== next.page) {
+                        resetIfInFlight(next.page)
+                    }
                     if (activeJob === job) {
                         activeJob = null
                         activeKey = null
                         activeRequestToken = 0L
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun processQueuedRequest(next: QueuedRequest) {
+        try {
+            withLogPage(next.page.number) {
+                processRequest(next)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Unexpected translation pipeline error" }
+            debugLogger?.error(STAGE, pageNumber = next.page.number) {
+                "Pipeline exception: ${e.javaClass.simpleName} ${e.message}"
+            }
+            if (isSessionActive(next.sessionToken)) {
+                next.page.translationStateFlow.value = TranslationStatus.Error(
+                    message = e.message ?: "Translation failed",
+                )
             }
         }
     }

@@ -295,16 +295,7 @@ class TranslationCoordinatorTest {
                 }
             }
         }
-        val coordinator = TranslationCoordinator(
-            textDetector = PlaceholderTextDetector(),
-            ocrEngine = PlaceholderOcrEngine(),
-            textTranslator = mockk(relaxed = true),
-            imageTypesetter = mockk(relaxed = true),
-            cache = makeCache(),
-            preferences = TranslationPreferences(InMemoryPreferenceStore()),
-            parentScope = backgroundScope,
-            dispatcher = dispatcher,
-        )
+        val coordinator = makeUnavailableCoordinator(dispatcher)
         coordinator.beginMangaSession(1L)
         runCurrent()
 
@@ -321,6 +312,46 @@ class TranslationCoordinatorTest {
         page.status = Page.State.Ready
         advanceUntilIdle()
         page.translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Unavailable>()
+    }
+
+    @Test
+    fun `a jump between dequeue and processing cancels the page waiting for an image`() = runTest {
+        val pages = makeChapterPages(count = 3)
+        pages.first().status = Page.State.Queue
+        val standard = StandardTestDispatcher(testScheduler)
+        lateinit var coordinator: TranslationCoordinator
+        var jumped = false
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                standard.dispatch(context, block)
+                if (!jumped && pages.first().translationStateFlow.value == TranslationStatus.Queued) {
+                    // Queue the worker and the jump behind the same lock, in that order.
+                    jumped = true
+                    coordinator.onPageSelected(pages, currentIndex = 2, mangaId = 1L, mangaTitle = "Jump")
+                    runCurrent()
+                }
+            }
+        }
+        coordinator = makeUnavailableCoordinator(dispatcher)
+        coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 1L, mangaTitle = "Jump")
+        advanceUntilIdle()
+
+        jumped shouldBe true
+        pages.last().translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Unavailable>()
+        pages.first().translationStateFlow.value shouldBe TranslationStatus.Idle
+    }
+
+    private fun TestScope.makeUnavailableCoordinator(dispatcher: CoroutineDispatcher): TranslationCoordinator {
+        return TranslationCoordinator(
+            textDetector = PlaceholderTextDetector(),
+            ocrEngine = PlaceholderOcrEngine(),
+            textTranslator = mockk(relaxed = true),
+            imageTypesetter = mockk(relaxed = true),
+            cache = makeCache(),
+            preferences = TranslationPreferences(InMemoryPreferenceStore()),
+            parentScope = backgroundScope,
+            dispatcher = dispatcher,
+        )
     }
 
     @Test
