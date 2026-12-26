@@ -1761,6 +1761,7 @@ class TranslationCoordinator(
                 val _ = cache.enforceSizeLimit(
                     maxBytes = maxSizeMb.toLong() * BYTES_PER_MB,
                     protectedIds = preferences.protectedMangaIdSet(),
+                    afterWrite = true,
                 )
             }
         } finally {
@@ -1803,6 +1804,7 @@ class TranslationCoordinator(
                 val _ = cache.enforceSizeLimit(
                     maxBytes = maxSizeMb.toLong() * BYTES_PER_MB,
                     protectedIds = preferences.protectedMangaIdSet(),
+                    afterWrite = true,
                 )
             }
             file
